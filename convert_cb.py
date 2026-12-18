@@ -8,12 +8,15 @@
 import os
 import re
 import sys
+import warnings
 from datetime import datetime
 
 import openpyxl
-from bs4 import BeautifulSoup
+from html.parser import HTMLParser
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
+from openpyxl.cell import WriteOnlyCell
+from openpyxl.worksheet.cell_range import MultiCellRange
 from openpyxl.worksheet.properties import PageSetupProperties
 from openpyxl.worksheet.table import Table, TableStyleInfo
 
@@ -131,22 +134,102 @@ def read_rows(path):
             continue
     if text is None:
         text = raw.decode("cp1251", errors="replace")
+    del raw  # освобождаем память: дальше нужен только текст
 
-    soup = BeautifulSoup(text, "html.parser")
-    # Удаляем скрытые элементы: их текст не виден в Excel, но попадает в get_text()
-    for tag in soup.find_all(style=True):
-        style = tag.get("style", "").replace(" ", "").lower()
-        if "display:none" in style or "mso-hide:all" in style:
-            tag.decompose()
-    rows = []
-    for tr in soup.find_all("tr"):
-        row = []
-        for cell in tr.find_all(["td", "th"]):
-            row.append(cell.get_text(" ", strip=True))
-            span = int(cell.get("colspan", 1) or 1)
-            row.extend([""] * (span - 1))
-        rows.append(row)
-    return rows
+    return _parse_html_rows(text)
+
+
+_VOID_TAGS = {"br", "hr", "img", "input", "meta", "link", "col", "area", "base", "wbr"}
+
+
+class _RowCollector(HTMLParser):
+    """Потоковый разбор HTML-таблицы без построения дерева (экономит память:
+    файл на десятки мегабайт не раздувается в гигабайт, как с BeautifulSoup).
+    Поведение то же: берём все строки <tr>, ячейки <td>/<th>, учитываем
+    colspan и пропускаем скрытые элементы (display:none / mso-hide:all)."""
+
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.rows = []
+        self._row = None
+        self._cell = None
+        self._span = 1
+        self._hidden_tag = None
+        self._hidden_depth = 0
+        self._buf = []
+
+    def _commit_text(self):
+        # текстовый узел = всё между двумя тегами; режем пробелы по краям узла
+        if self._buf:
+            piece = "".join(self._buf).strip()
+            self._buf = []
+            if piece and self._cell is not None and self._hidden_tag is None:
+                self._cell.append(piece)
+
+    def _flush_cell(self):
+        if self._cell is not None and self._row is not None:
+            self._row.append(" ".join(self._cell))
+            self._row.extend([""] * (self._span - 1))
+        self._cell = None
+
+    def _flush_row(self):
+        # строка заголовка у банка бывает не закрыта </tr> — сохраняем её
+        # в момент, когда начинается следующая
+        self._flush_cell()
+        if self._row is not None:
+            self.rows.append(self._row)
+        self._row = None
+
+    def handle_starttag(self, tag, attrs):
+        self._commit_text()
+        if self._hidden_tag is not None:
+            if tag == self._hidden_tag:
+                self._hidden_depth += 1
+            return
+        style = dict(attrs).get("style")
+        if style:
+            st = style.replace(" ", "").lower()
+            if ("display:none" in st or "mso-hide:all" in st) and tag not in _VOID_TAGS:
+                self._hidden_tag, self._hidden_depth = tag, 1
+                return
+        if tag == "tr":
+            self._flush_row()
+            self._row = []
+        elif tag in ("td", "th"):
+            self._flush_cell()
+            try:
+                self._span = max(1, int(dict(attrs).get("colspan", 1) or 1))
+            except ValueError:
+                self._span = 1
+            self._cell = []
+
+    def handle_endtag(self, tag):
+        self._commit_text()
+        if self._hidden_tag is not None:
+            if tag == self._hidden_tag:
+                self._hidden_depth -= 1
+                if self._hidden_depth == 0:
+                    self._hidden_tag = None
+            return
+        if tag in ("td", "th"):
+            self._flush_cell()
+        elif tag in ("tr", "thead", "tbody", "table"):
+            self._flush_row()
+
+    def handle_data(self, data):
+        if self._hidden_tag is None and self._cell is not None:
+            self._buf.append(data)
+
+
+def _parse_html_rows(text):
+    parser = _RowCollector()
+    step = 1 << 20  # подаём по 1 МБ, чтобы не копировать весь файл целиком
+    for i in range(0, len(text), step):
+        parser.feed(text[i:i + step])
+    parser.close()
+    parser._commit_text()
+    parser._flush_row()
+    return parser.rows
 
 
 # ---------- разбор структуры отчёта ----------
@@ -252,116 +335,51 @@ def split_report(rows):
 
 # ---------- запись ----------
 def build(out_path, meta, header, data, footer):
+    """Пишет оформленный .xlsx потоковым способом (write_only): строки не
+    накапливаются в памяти, поэтому выписки на десятки тысяч строк не
+    «роняют» бесплатный сервер. Внешний вид и формулы — те же.
+    Примечание: список data при этом преобразуется «на месте»."""
     kinds = [column_kind(h) for h in header]
     ncol = len(header)
     last_col = get_column_letter(ncol)
 
-    wb = openpyxl.Workbook()
-    ws = wb.active
-    ws.title = "Выписка"
-    ws.sheet_view.showGridLines = False
-
-    # Шапка отчёта
-    r = 1
-    for i, line in enumerate(meta):
-        if ncol > 1:
-            ws.merge_cells(start_row=r, start_column=1, end_row=r, end_column=ncol)
-        cell = ws.cell(row=r, column=1, value=line)
-        cell.font = TITLE_FONT if (i == 0 or "Сведения" in line) else INFO_FONT
-        cell.alignment = Alignment(horizontal="left", vertical="center")
-        r += 1
-    r += 1  # пустая строка перед таблицей
-
-    # Заголовки
-    header_row = r
-    for c, name in enumerate(header, 1):
-        cell = ws.cell(row=header_row, column=c, value=name)
-        cell.font = HEADER_FONT
-        cell.fill = HEADER_FILL
-        cell.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
-    ws.row_dimensions[header_row].height = 30
-
-    # Данные
-    first = header_row + 1
-    for r_idx, values in enumerate(data, start=first):
-        for c_idx, (value, kind) in enumerate(zip(values, kinds), start=1):
+    # Преобразуем значения один раз и заодно считаем ширину текстовых колонок
+    longest = [len(h) for h in header]
+    for i, values in enumerate(data):
+        new = []
+        for c, (value, kind) in enumerate(zip(values, kinds)):
             if kind == "money":
                 value = to_money(value)
             elif kind == "date":
                 value = to_date(value)
             else:
                 value = to_text(value)
+                n = len(value) if value else 0
+                if n > longest[c]:
+                    longest[c] = n
+            new.append(value)
+        data[i] = new
 
-            cell = ws.cell(row=r_idx, column=c_idx, value=value)
-            cell.font = BODY_FONT
-            if kind == "money":
-                cell.number_format = MONEY_FORMAT
-                cell.alignment = Alignment(horizontal="right", vertical="center")
-            elif kind == "date":
-                cell.number_format = DATE_FORMAT
-                cell.alignment = Alignment(horizontal="center", vertical="center")
-            else:
-                cell.alignment = Alignment(horizontal="left", vertical="center")
-    last = first + len(data) - 1
-
-    # Умная таблица (фильтры, полосы, автоматическое расширение)
-    table = Table(displayName="Vypiska", ref=f"A{header_row}:{last_col}{last}")
-    table.tableStyleInfo = TableStyleInfo(
-        name="TableStyleMedium2", showRowStripes=True, showColumnStripes=False
-    )
-    ws.add_table(table)
-
-    # Строка «Итого» под таблицей. SUBTOTAL считает только видимые строки,
-    # поэтому итог меняется при фильтрации.
-    total_row = last + 1
-    ws.cell(row=total_row, column=1, value="Итого по видимым строкам").font = BOLD_FONT
-    for c, kind in enumerate(kinds, 1):
-        if kind == "money":
-            col = get_column_letter(c)
-            cell = ws.cell(row=total_row, column=c, value=f"=SUBTOTAL(9,{col}{first}:{col}{last})")
-            cell.font = BOLD_FONT
-            cell.number_format = MONEY_FORMAT
-            cell.alignment = Alignment(horizontal="right", vertical="center")
-    for c in range(1, ncol + 1):
-        ws.cell(row=total_row, column=c).border = TOTAL_BORDER
-
-    # Итоговые строки самого банка (как есть, с суммами)
-    fr = total_row + 1
-    for values in footer:
-        ws.cell(row=fr, column=1, value=clean(values[0])).font = BOLD_FONT
-        for c, kind in enumerate(kinds, 1):
-            if kind == "money" and c - 1 < len(values):
-                cell = ws.cell(row=fr, column=c, value=to_money(values[c - 1]))
-                cell.font = BOLD_FONT
-                cell.number_format = MONEY_FORMAT
-                cell.alignment = Alignment(horizontal="right", vertical="center")
-        fr += 1
-
-    # Ширина колонок по содержимому (с ограничением)
-    for c, kind in enumerate(kinds, 1):
-        if kind == "date":
-            width = 18
-        elif kind == "money":
-            width = 18
+    widths = []
+    for c, kind in enumerate(kinds):
+        if kind in ("date", "money"):
+            widths.append(18)
         else:
-            longest = max(
-                [len(str(ws.cell(row=rr, column=c).value or "")) for rr in range(first, last + 1)]
-                + [len(header[c - 1])]
-            )
-            width = min(max(12, longest + 2), 60)
-        ws.column_dimensions[get_column_letter(c)].width = width
+            widths.append(min(max(12, longest[c] + 2), 60))
+
+    wb = openpyxl.Workbook(write_only=True)
+    ws = wb.create_sheet("Выписка")
+    ws.sheet_view.showGridLines = False
+
+    header_row = len(meta) + 2          # шапка + пустая строка
+    first = header_row + 1
+    last = first + len(data) - 1
+    total_row = last + 1
+
+    # Свойства листа задаём ДО записи строк (требование потокового режима)
+    for c, w in enumerate(widths, 1):
+        ws.column_dimensions[get_column_letter(c)].width = w
     ws.row_dimensions[header_row].height = 30
-
-    # Длинный текст (назначение платежа и т. п.) переносим по словам
-    for c, kind in enumerate(kinds, 1):
-        letter = get_column_letter(c)
-        if kind == "text" and ws.column_dimensions[letter].width >= 60:
-            for rr in range(first, last + 1):
-                ws.cell(row=rr, column=c).alignment = Alignment(
-                    horizontal="left", vertical="center", wrap_text=True
-                )
-
-    # Удобства просмотра и печати
     ws.freeze_panes = f"A{first}"
     ws.print_title_rows = f"{header_row}:{header_row}"
     ws.page_setup.orientation = "landscape"
@@ -369,21 +387,117 @@ def build(out_path, meta, header, data, footer):
     ws.page_setup.fitToWidth = 1
     ws.page_setup.fitToHeight = 0
 
+    # Шапка отчёта (строки объединяются на всю ширину таблицы)
+    merges = []
+    for i, line in enumerate(meta, start=1):
+        cell = WriteOnlyCell(ws, value=line)
+        cell.font = TITLE_FONT if (i == 1 or "Сведения" in line) else INFO_FONT
+        cell.alignment = Alignment(horizontal="left", vertical="center")
+        ws.append([cell])
+        if ncol > 1:
+            merges.append(f"A{i}:{last_col}{i}")
+    if merges:
+        ws.merged_cells = MultiCellRange(merges)
+    ws.append([])  # пустая строка перед таблицей
+
+    # Заголовки
+    head_cells = []
+    for name in header:
+        cell = WriteOnlyCell(ws, value=name)
+        cell.font = HEADER_FONT
+        cell.fill = HEADER_FILL
+        cell.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
+        head_cells.append(cell)
+    ws.append(head_cells)
+
+    # Данные
+    wrap_text_cols = [k == "text" and w >= 60 for k, w in zip(kinds, widths)]
+    for values in data:
+        row = []
+        for c, (value, kind) in enumerate(zip(values, kinds)):
+            cell = WriteOnlyCell(ws, value=value)
+            cell.font = BODY_FONT
+            if kind == "money":
+                cell.number_format = MONEY_FORMAT
+                cell.alignment = Alignment(horizontal="right", vertical="center")
+            elif kind == "date":
+                cell.number_format = DATE_FORMAT
+                cell.alignment = Alignment(horizontal="center", vertical="center")
+            elif wrap_text_cols[c]:
+                cell.alignment = Alignment(horizontal="left", vertical="center", wrap_text=True)
+            else:
+                cell.alignment = Alignment(horizontal="left", vertical="center")
+            row.append(cell)
+        ws.append(row)
+
+    # Умная таблица (фильтры, полосы, автоматическое расширение)
+    table = Table(displayName="Vypiska", ref=f"A{header_row}:{last_col}{last}")
+    table._initialise_columns()  # в потоковом режиме имена колонок задаём вручную
+    for col, name in zip(table.tableColumns, header):
+        col.name = str(name)
+    table.tableStyleInfo = TableStyleInfo(
+        name="TableStyleMedium2", showRowStripes=True, showColumnStripes=False
+    )
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")  # предупреждение о ручных колонках — мы их задали
+        ws.add_table(table)
+
+    # Строка «Итого» под таблицей. SUBTOTAL считает только видимые строки,
+    # поэтому итог меняется при фильтрации.
+    total_cells = []
+    for c, kind in enumerate(kinds, 1):
+        cell = WriteOnlyCell(ws)
+        if c == 1:
+            cell.value = "Итого по видимым строкам"
+            cell.font = BOLD_FONT
+        if kind == "money":
+            col = get_column_letter(c)
+            cell.value = f"=SUBTOTAL(9,{col}{first}:{col}{last})"
+            cell.font = BOLD_FONT
+            cell.number_format = MONEY_FORMAT
+            cell.alignment = Alignment(horizontal="right", vertical="center")
+        cell.border = TOTAL_BORDER
+        total_cells.append(cell)
+    ws.append(total_cells)
+
+    # Итоговые строки самого банка (как есть, с суммами)
+    for values in footer:
+        row = [None] * ncol
+        first_cell = WriteOnlyCell(ws, value=clean(values[0]))
+        first_cell.font = BOLD_FONT
+        row[0] = first_cell
+        for c, kind in enumerate(kinds, 1):
+            if kind == "money" and c - 1 < len(values):
+                cell = WriteOnlyCell(ws, value=to_money(values[c - 1]))
+                cell.font = BOLD_FONT
+                cell.number_format = MONEY_FORMAT
+                cell.alignment = Alignment(horizontal="right", vertical="center")
+                row[c - 1] = cell
+        ws.append(row)
+
     wb.save(out_path)
 
 
 # ---------- запуск ----------
-def convert(path):
+def convert(path, out_dir=None):
+    """Оформляет файл. Результат кладёт рядом с исходным или в out_dir."""
     rows = read_rows(path)
     meta, header, data, footer = split_report(rows)
+    del rows
+    n_data = len(data)
     header, combined = split_account_column(header, data + footer)
+    del data, footer
     combined = fix_account_values(header, combined)
-    data, footer = combined[:len(data)], combined[len(data):]
+    data, footer = combined[:n_data], combined[n_data:]
+    del combined
     header = unique_names(header)
     base, _ = os.path.splitext(path)
+    if out_dir:
+        os.makedirs(out_dir, exist_ok=True)
+        base = os.path.join(out_dir, os.path.basename(base))
     out = base + "_оформлен.xlsx"
     build(out, meta, header, data, footer)
-    return out, len(data)
+    return out, n_data
 
 
 def main():
