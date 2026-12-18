@@ -264,21 +264,70 @@ async def handle_convert_document(update: Update, context: ContextTypes.DEFAULT_
             os.remove(local_path)
 
 
+def _unpack_zip_to_pending(zip_path, uid, pending):
+    """Распаковывает .xls/.xlsx из архива в папку загрузок и добавляет их
+    в список файлов на расчёт. Возвращает число добавленных файлов."""
+    added = 0
+    with zipfile.ZipFile(zip_path) as zf:
+        for idx, info in enumerate(zf.infolist(), 1):
+            base = os.path.basename(info.filename)
+            if (info.is_dir() or not base.lower().endswith(('.xls', '.xlsx'))
+                    or '__MACOSX' in info.filename or base.startswith(('~$', '._'))
+                    or info.file_size > MAX_UNPACKED):
+                continue
+            safe = re.sub(r'[^\w.\- ()]', '_', base)
+            out = os.path.join(DOWNLOAD_DIR, f"{uid}_{idx}_{safe}")
+            with zf.open(info) as src, open(out, 'wb') as dst:
+                shutil.copyfileobj(src, dst)
+            pending.append({'path': out, 'name': base})
+            added += 1
+    return added
+
+
 async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if context.user_data.get('mode') == 'convert':
         await handle_convert_document(update, context)
         return
     doc = update.message.document
-    if not doc.file_name.lower().endswith(('.xlsx', '.xls')):
-        await update.message.reply_text("Пришлите файл в формате .xlsx или .xls")
+    name = doc.file_name or 'file'
+    low = name.lower()
+    if not low.endswith(('.xlsx', '.xls', '.zip')):
+        await update.message.reply_text(
+            "Пришлите файл в формате .xlsx, .xls или .zip (архив с такими файлами)")
         return
 
-    local_path = os.path.join(DOWNLOAD_DIR, f"{doc.file_unique_id}_{doc.file_name}")
+    if doc.file_size and doc.file_size > TG_DOWNLOAD_LIMIT:
+        mb = doc.file_size / 1024 / 1024
+        await update.message.reply_text(
+            f"❌ Файл {name} слишком большой ({mb:.1f} МБ). Telegram не позволяет "
+            "ботам скачивать файлы больше 20 МБ.\n\n"
+            "Что можно сделать:\n"
+            "• упакуйте файл в ZIP-архив (выписки сжимаются в 10–15 раз) и "
+            "отправьте архив — я распакую и посчитаю;\n"
+            "• либо выгрузите выписку из банка за меньший период;\n"
+            "• либо обработайте файл на компьютере офлайн-программой.")
+        return
+
+    local_path = os.path.join(DOWNLOAD_DIR, f"{doc.file_unique_id}_{name}")
     file = await doc.get_file()
     await file.download_to_drive(local_path)
 
     pending = context.user_data.setdefault('pending_files', [])
-    pending.append({'path': local_path, 'name': doc.file_name})
+    if low.endswith('.zip'):
+        try:
+            added = await asyncio.to_thread(
+                _unpack_zip_to_pending, local_path, doc.file_unique_id, pending)
+        except zipfile.BadZipFile:
+            await update.message.reply_text(f"❌ {name}: не удалось открыть архив (повреждён?).")
+            return
+        finally:
+            if os.path.exists(local_path):
+                os.remove(local_path)
+        if not added:
+            await update.message.reply_text(f"В архиве {name} нет файлов .xls или .xlsx.")
+            return
+    else:
+        pending.append({'path': local_path, 'name': name})
 
     # переносим отправку запроса периода на чуть позже - если пользователь
     # шлёт ещё файлы, таймер каждый раз сбрасывается (debounce).
@@ -373,16 +422,23 @@ async def process_batch(update: Update, context: ContextTypes.DEFAULT_TYPE,
         await context.bot.send_message(chat_id, "Нет файлов для расчёта. Пришлите xlsx-файл(ы).")
         return
 
+    if any(os.path.exists(f['path']) and os.path.getsize(f['path']) > 5 * 1024 * 1024
+           for f in pending):
+        await context.bot.send_message(
+            chat_id, "⏳ Файлы большие — расчёт может занять несколько минут. "
+                     "Результаты пришлю сюда же.")
+
     results = []
     for f in pending:
         out_path = None
         try:
-            data = ac.analyze(f['path'])
+            data = await asyncio.to_thread(ac.analyze, f['path'])
             summary = ac.summarize(data, start_date=start_d, end_date=end_d)
             results.append({'name': f['name'], 'summary': summary})
 
             out_path = os.path.join(DOWNLOAD_DIR, f"report_{os.path.basename(f['path'])}.xlsx")
-            ac.export_xlsx(data, out_path, start_date=start_d, end_date=end_d)
+            await asyncio.to_thread(ac.export_xlsx, data, out_path,
+                                    start_date=start_d, end_date=end_d)
 
             text = (
                 f"📄 {f['name']}\n"
