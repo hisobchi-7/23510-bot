@@ -31,7 +31,8 @@ TOTAL_BORDER = Border(top=Side(style="thin", color="1F4E78"))
 
 MONEY_FORMAT = "#,##0.00"
 DATE_FORMAT = "dd.mm.yyyy hh:mm"
-DATE_FORMATS = ("%d.%m.%Y %H:%M:%S", "%d.%m.%Y %H:%M", "%d.%m.%Y")
+DATE_FORMATS = ("%d.%m.%Y %H:%M:%S", "%d.%m.%Y %H:%M", "%d.%m.%Y",
+                "%d/%m/%Y %H:%M:%S", "%d/%m/%Y %H:%M", "%d/%m/%Y")
 MONEY_PREFIXES = ("Оборот", "Сумма", "Остаток")
 
 
@@ -124,6 +125,10 @@ def read_rows(path):
             rows.append(row)
         return rows
 
+    # Текстовая выгрузка (колонки через Tab / ; / ,) под видом Excel
+    if raw.lstrip(b"\xef\xbb\xbf \t\r\n")[:1] != b"<":
+        return _read_delimited(raw)
+
     # HTML-выгрузка, сохранённая как .xls (самый частый случай)
     text = None
     for enc in ("utf-8", "cp1251"):
@@ -137,6 +142,28 @@ def read_rows(path):
     del raw  # освобождаем память: дальше нужен только текст
 
     return _parse_html_rows(text)
+
+
+def _read_delimited(raw):
+    """Читает текстовую выгрузку (Tab / ; / ,), кодировка utf-8 или windows-1251."""
+    import csv
+    import io
+    if raw.startswith(b"\xef\xbb\xbf"):
+        raw = raw[3:]
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        text = raw.decode("cp1251", errors="replace")
+    delim = "\t"
+    for line in text.splitlines()[:60]:
+        if line.lstrip('" ').startswith("Дата"):
+            counts = {d: line.count(d) for d in ("\t", ";", ",")}
+            best = max(counts, key=counts.get)
+            if counts[best] >= 5:
+                delim = best
+            break
+    return [list(r) for r in csv.reader(io.StringIO(text, newline=""),
+                                        delimiter=delim, quotechar='"')]
 
 
 _VOID_TAGS = {"br", "hr", "img", "input", "meta", "link", "col", "area", "base", "wbr"}

@@ -132,6 +132,11 @@ def _read_sheet_rows(path, sheet_name=None):
     if head == b'<':  # HTML-таблица с расширением .xls (выгрузка Клиент-Банка)
         return _read_html_rows(path)
 
+    # текстовая выгрузка (Tab/;/,) под видом Excel
+    rows = _read_delimited_rows(path)
+    if any(r and str(r[0]).strip() == 'Дата' for r in rows[:60]):
+        return rows
+
     raise ValueError(
         "Не удалось определить формат файла (не .xlsx и не .xls). "
         f"Первые байты файла: {magic!r}. Откройте файл в Excel и сохраните "
@@ -139,7 +144,8 @@ def _read_sheet_rows(path, sheet_name=None):
     )
 
 
-_HTML_DT_RE = re.compile(r'^(\d{2})\.(\d{2})\.(\d{4})(?:\s+(\d{2}):(\d{2}):(\d{2}))?$')
+_HTML_DT_RE = re.compile(
+    r'^(\d{1,2})[./](\d{1,2})[./](\d{4})(?:\s+(\d{1,2}):(\d{2})(?::(\d{2}))?)?$')
 
 
 def _html_number(text):
@@ -206,9 +212,15 @@ def _read_html_rows(path):
     parser = _TableParser()
     parser.feed(text)
 
+    return _normalize_table_rows(parser.rows)
+
+
+def _normalize_table_rows(rows):
+    """Строки таблицы из текста (HTML/CSV) -> как из настоящего Excel:
+    дата -> datetime, сумма -> float, № док и Оп -> int."""
     out = []
-    for row in parser.rows:
-        m = _HTML_DT_RE.match(row[0]) if row else None
+    for row in rows:
+        m = _HTML_DT_RE.match(row[0].strip()) if row else None
         if m and len(row) >= 8:
             d, mo, y, H, Mi, S = m.groups()
             dt = datetime(int(y), int(mo), int(d), int(H or 0), int(Mi or 0), int(S or 0))
@@ -227,6 +239,33 @@ def _read_html_rows(path):
         else:
             out.append(tuple(row))
     return out
+
+
+def _read_delimited_rows(path):
+    """Текстовая выгрузка (колонки через Tab / ; / ,), которую банк сохраняет
+    под именем .xlsx или .xls. Кодировка windows-1251 или utf-8."""
+    import csv
+    import io
+    with open(path, 'rb') as f:
+        raw = f.read()
+    if raw.startswith(b'\xef\xbb\xbf'):
+        raw = raw[3:]
+    try:
+        text = raw.decode('utf-8')
+    except UnicodeDecodeError:
+        text = raw.decode('cp1251', errors='replace')
+    del raw
+
+    delim = '\t'
+    for line in text.splitlines()[:60]:
+        if line.lstrip('" ').startswith('Дата'):
+            counts = {d: line.count(d) for d in ('\t', ';', ',')}
+            best = max(counts, key=counts.get)
+            if counts[best] >= 5:
+                delim = best
+            break
+    rows = list(csv.reader(io.StringIO(text, newline=''), delimiter=delim, quotechar='"'))
+    return _normalize_table_rows(rows)
 
 
 def load_rows(path, sheet_name=None):
